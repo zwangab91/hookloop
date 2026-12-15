@@ -1,0 +1,161 @@
+name: hookloop review
+
+# Phone-friendly approval. Every review-mode video gets an issue labelled `hookloop-review`.
+# The repo owner approves by commenting /approve (or adding the `approve` label) and rejects with
+# /reject (or the `reject` label, or by closing the issue). Approval dispatches the daily workflow's
+# existing approve path, which publishes every approved video and reports back on its issue.
+# Nothing here posts on its own: publishing only follows the owner's approval.
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Open review issues for up to N already-pending posts (newest first) whose video has not expired"
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+  issues: write
+  actions: write             # to dispatch the daily workflow's approve run; to read rendered-video artifacts
+
+jobs:
+  decide:
+    if: >-
+      github.event_name != 'workflow_dispatch' &&
+      !github.event.issue.pull_request &&
+      github.event.sender.login == github.repository_owner &&
+      contains(github.event.issue.labels.*.name, 'hookloop-review') &&
+      github.event.issue.state == 'open'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: hookloop-review-${{ github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the decision
+        id: d
+        env:
+          EVENT: ${{ github.event_name }}
+          LABEL: ${{ github.event.label.name }}
+          COMMENT: ${{ github.event.comment.body }}
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          printf '%s' "$BODY" > /tmp/body.txt
+          PID=$(PYTHONPATH=. python3 -c "import sys; from hookloop.review import parse_post_id; print(parse_post_id(open('/tmp/body.txt').read()) or '')")
+          [ -n "$PID" ] || { echo "::warning::no post id marker on this issue"; echo "decision=none" >> "$GITHUB_OUTPUT"; exit 0; }
+          if [ "$EVENT" = "issues" ]; then
+            case "$LABEL" in approve) D=approve ;; reject) D=reject ;; *) D=none ;; esac
+          else
+            printf '%s' "$COMMENT" > /tmp/comment.txt
+            D=$(PYTHONPATH=. python3 -c "from hookloop.review import decision; print(decision(open('/tmp/comment.txt').read()) or 'none')")
+          fi
+          echo "post $PID -> $D"
+          echo "decision=$D" >> "$GITHUB_OUTPUT"; echo "post_id=$PID" >> "$GITHUB_OUTPUT"
+
+      - name: Approve
+        if: steps.d.outputs.decision == 'approve'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.issue.number }}
+        run: |
+          R="repos/$GITHUB_REPOSITORY"
+          gh api "$R/issues/$N/labels" -f 'labels[]=approve' >/dev/null
+          gh api -X DELETE "$R/issues/$N/labels/publish-failed" >/dev/null 2>&1 || true
+          # labels added with GITHUB_TOKEN don't trigger workflows, so dispatch the publish run directly
+          gh api -X POST "$R/actions/workflows/daily.yml/dispatches" -f ref="${{ github.event.repository.default_branch }}" -f 'inputs[approve]=issues'
+          gh api "$R/issues/$N/comments" -f body="Approved. Publishing in the next **hookloop daily** run ([Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/daily.yml)); I'll report back here." >/dev/null
+
+      - name: Reject
+        if: steps.d.outputs.decision == 'reject'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.issue.number }}
+        run: |
+          R="repos/$GITHUB_REPOSITORY"
+          gh api "$R/issues/$N/labels" -f 'labels[]=reject' >/dev/null
+          gh api -X PATCH "$R/issues/$N" -f state=closed -f state_reason=not_planned >/dev/null
+          echo "closed #$N: not published"
+
+  # One-off: open review issues for posts that were already pending before this flow existed.
+  backfill-list:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.l.outputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: l
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX: ${{ github.event.inputs.backfill }}
+        run: |
+          R="repos/$GITHUB_REPOSITORY"
+          existing=$(gh api "$R/issues?labels=hookloop-review&state=all&per_page=100" --jq '.[].body' | grep -oE 'hookloop-post-id: [a-z0-9-]+' | cut -d' ' -f2 || true)
+          artifacts=$(gh api "$R/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.expired|not) | .name')
+          pending=$(python3 -c "import sqlite3; c=sqlite3.connect('state/hookloop.db'); print('\n'.join(r[0] for r in c.execute(\"select id from posts where status='pending_review' order by id desc\")))")
+          ids=()
+          for p in $pending; do
+            grep -qx "$p" <<<"$existing" && continue
+            grep -qx "hookloop-$p" <<<"$artifacts" || continue
+            ids+=("$p"); [ "${#ids[@]}" -ge "$MAX" ] && break
+          done
+          json=$(printf '%s\n' "${ids[@]}" | jq -R . | jq -cs 'map(select(length>0))')
+          echo "backfill: $json"; echo "ids=$json" >> "$GITHUB_OUTPUT"
+
+  backfill-open:
+    needs: backfill-list
+    if: needs.backfill-list.outputs.ids != '[]' && needs.backfill-list.outputs.ids != ''
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1        # issues open in order, newest first
+      matrix:
+        post_id: ${{ fromJSON(needs.backfill-list.outputs.ids) }}
+    env:
+      # only so the issue can say which platforms an approval would publish to
+      TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
+      TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
+      TIKTOK_REFRESH_TOKEN: ${{ secrets.TIKTOK_REFRESH_TOKEN }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+      HOOKLOOP_STATE_KEY: ${{ secrets.HOOKLOOP_STATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - name: Restore the rendered post
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_ID: ${{ matrix.post_id }}
+        run: |
+          AID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=hookloop-$POST_ID" --jq '.artifacts[0].id // empty')
+          [ -n "$AID" ] || { echo "::error::no artifact for $POST_ID"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$AID/zip" > /tmp/post.zip
+          mkdir -p /tmp/post output review && unzip -o -q /tmp/post.zip -d /tmp/post
+          # artifacts keep output/<post_id>/..., possibly with the common prefix stripped
+          src=$(dirname "$(find /tmp/post -name video.mp4 | head -1)")
+          mkdir -p "output/$POST_ID" && cp -r "$src"/. "output/$POST_ID/"
+          cp "output/$POST_ID/video.mp4" "review/$POST_ID.mp4"
+          ls -la "output/$POST_ID"
+      - name: Upload review video
+        id: rvup
+        uses: actions/upload-artifact@v7
+        with:
+          path: review/${{ matrix.post_id }}.mp4
+          archive: false
+          retention-days: 30
+      - name: Open review issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_ID: ${{ matrix.post_id }}
+          VIDEO_URL: ${{ steps.rvup.outputs.artifact-url }}
+        run: bash scripts/open_review_issue.sh "output/$POST_ID" "$VIDEO_URL" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
