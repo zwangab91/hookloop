@@ -277,7 +277,7 @@ def test_review_mode_then_approve_on_a_fresh_runner(cfg, tmp_path, monkeypatch):
     cli.ci_report(s)
     assert s["status"] == "pending_review" and posted == []
     pid = s["post_id"]
-    assert out.read_text() == f"post_id={pid}\n"
+    assert out.read_text() == f"post_id={pid}\nstatus=pending_review\n"
     card = summ.read_text()
     assert f"approve: `{pid}`" in card and f"hookloop-{pid}" in card and "Full script" in card
 

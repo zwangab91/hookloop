@@ -10,13 +10,14 @@ on:
         type: boolean
         default: false
       approve:
-        description: "Publish a pending post id (review mode)"
+        description: "Publish a pending post id, or 'issues' = every open review issue labelled approve"
         type: string
         default: ""
 
 permissions:
   contents: write            # to commit state/hookloop.db back (rotation, hook library, rotated tokens)
   actions: read              # approve runs fetch the reviewed video from the run that rendered it
+  issues: write              # review mode: one review issue per video; approve runs report back on it
 
 concurrency:
   group: hookloop
@@ -86,26 +87,14 @@ jobs:
           path: ~/.cache/hookloop
           key: kokoro-v1.0
 
-      - name: Fetch the video you approved
+      - name: Publish approved post(s)
         if: ${{ github.event.inputs.approve != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          POST_ID: ${{ github.event.inputs.approve }}
+          APPROVE: ${{ github.event.inputs.approve }}
         run: |
-          [[ "$POST_ID" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+$ ]] || { echo "::error::'$POST_ID' is not a post id"; exit 1; }
-          AID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=hookloop-$POST_ID" --jq '.artifacts[0].id // empty')
-          [ -n "$AID" ] || { echo "::error::no rendered video found for $POST_ID (artifacts expire after 30 days)"; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$AID/zip" > /tmp/post.zip
-          mkdir -p /tmp/post "output/$POST_ID" && unzip -o -q /tmp/post.zip -d /tmp/post
-          find /tmp/post \( -name 'video*.mp4' -o -name 'cover*.jpg' \) -exec cp {} "output/$POST_ID/" \;
-          [ -f "output/$POST_ID/video.mp4" ] || { echo "::error::artifact has no video.mp4"; exit 1; }
-          ls -la "output/$POST_ID"
-
-      - name: Publish the approved post
-        if: ${{ github.event.inputs.approve != '' }}
-        env:
-          POST_ID: ${{ github.event.inputs.approve }}
-        run: hookloop -c config.yaml approve "$POST_ID"
+          [[ "$APPROVE" == "issues" || "$APPROVE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+$ ]] || { echo "::error::'$APPROVE' is not a post id"; exit 1; }
+          bash scripts/publish_approved.sh "$APPROVE"
 
       - name: Daily loop
         id: loop
@@ -130,6 +119,31 @@ jobs:
             output/media_kit.md
           retention-days: 30
           if-no-files-found: ignore
+
+      # Review mode: a phone-friendly review issue with a direct (unzipped) link to the video
+      - name: Stage review video
+        id: rv
+        if: ${{ steps.loop.outputs.status == 'pending_review' }}
+        env:
+          POST_ID: ${{ steps.loop.outputs.post_id }}
+        run: mkdir -p review && cp "output/$POST_ID/video.mp4" "review/$POST_ID.mp4"
+
+      - name: Upload review video
+        id: rvup
+        if: ${{ steps.loop.outputs.status == 'pending_review' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: review/${{ steps.loop.outputs.post_id }}.mp4
+          archive: false
+          retention-days: 30
+
+      - name: Open review issue
+        if: ${{ steps.loop.outputs.status == 'pending_review' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_ID: ${{ steps.loop.outputs.post_id }}
+          VIDEO_URL: ${{ steps.rvup.outputs.artifact-url }}
+        run: bash scripts/open_review_issue.sh "output/$POST_ID" "$VIDEO_URL" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
       - name: Persist state
         if: always()

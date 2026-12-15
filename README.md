@@ -61,9 +61,57 @@ publishing in dry-run mode. Everything else is the production code path.
 5. `hookloop run --dry-run` locally, watch `output/<date>-<topic>/video.mp4`.
 6. Push to a **private** GitHub repo, add the env vars as Actions secrets, and the workflow runs daily.
 
-Want to see each video before it goes out? Set `publish.mode: review`. The run renders, pings
-Slack, and waits. Approve with `hookloop approve <post_id>`, or from GitHub: Actions → hookloop
-daily → Run workflow → `approve: <post_id>`.
+Want to see each video before it goes out? Set `publish.mode: review` (the default in `config.yaml`).
+The run renders, pings Slack if `SLACK_WEBHOOK_URL` is set, opens a review issue, and waits.
+
+### Review from your phone (GitHub issues)
+
+Each review-mode run opens **one GitHub issue** labelled `hookloop-review`, assigned to the repo owner, so
+it shows up in the GitHub mobile app's notifications. The issue has:
+
+- a **Watch the video** link: the MP4 is uploaded as an unzipped artifact, so it opens directly (sign-in required, kept 30 days);
+- the hook, topic and why it was picked, the caption and hashtags, the full script, and which platforms an approval publishes to.
+
+To decide, reply on the issue (only the repo owner's replies count):
+
+| You do | What happens |
+|---|---|
+| comment `/approve` (also `approve`, `ship it`, `lgtm`, 👍) or add the `approve` label | `.github/workflows/review.yml` dispatches **hookloop daily** with `approve: issues`, which publishes every open review issue labelled `approve`, comments the result, and closes the issue |
+| comment `/reject` (also `skip`, 👎), add the `reject` label, or close the issue | nothing is posted; the issue is closed |
+| publishing fails (e.g. no platform credentials yet) | the issue gets the error as a comment, `approve` is swapped for `publish-failed`, and the post stays `pending_review`; approve again to retry |
+
+This is still review mode: nothing posts without your approval. The old routes still work:
+`hookloop approve <post_id>` locally, or Actions → hookloop daily → Run workflow → `approve: <post_id>`.
+
+Posts that were already pending before this flow existed can get issues too: Actions → hookloop review →
+Run workflow → `backfill: N` opens issues for the N newest pending posts whose video has not expired.
+
+## Status (2026-12-15)
+
+- The daily workflow runs green every day in review mode, with the Claude subscription token as the brain.
+- **Nothing has been published yet.** 24 videos are `pending_review` (2026-11-20 → 2026-12-15).
+- **No publishing credentials are set.** The run log shows `TIKTOK_*`, `IG_*` and `YT_*` secrets all empty and no tokens
+  in `state/hookloop.db`, so an approval cannot post anywhere until at least one platform is connected
+  (`hookloop auth youtube` etc., see *Go live* steps 3 and 6). Approving now leaves a `publish-failed` note and keeps the post pending.
+- **Research keys are missing**, so the trend-first path never runs (see below).
+- `SLACK_WEBHOOK_URL` is not set, so the review issue is now the only notification.
+
+### Missing research keys and what each unlocks
+
+| Secret | Unlocks | Without it (today) |
+|---|---|---|
+| `APIFY_TOKEN` | Steps 2–4 on TikTok + Instagram: hashtag search for 1M+ view videos, the trend scan that picks topics from what is actually going viral, and the hook library learned from their first 10 seconds | 0 source videos and an empty hook library; topics come from Claude web search; scripts use generic hook types |
+| `YOUTUBE_API_KEY` | The same research and trend scan on YouTube Shorts (YouTube Data API v3, free quota) | YouTube Shorts are not studied |
+| `OPENAI_API_KEY` | Transcribing the first 10s of each source video (or set `research.transcriber: local` and install `.[local-asr]` to do it for free) | hooks are learned from frames + captions only, once research keys exist |
+
+Each needs an account with that provider (Apify has a free tier with monthly credit; the YouTube key is free on a Google Cloud project).
+Add them as Actions secrets; `hookloop doctor` shows what is set.
+
+### Next steps
+
+1. Owner: connect at least one platform (YouTube Shorts is the cheapest: `hookloop auth youtube`, then add `YT_CLIENT_ID`, `YT_CLIENT_SECRET`, `YT_REFRESH_TOKEN` as secrets).
+2. Owner: review the open `hookloop-review` issues and approve or reject.
+3. Owner (optional): add `YOUTUBE_API_KEY` and `APIFY_TOKEN` to turn on trend-first topics and the hook library.
 
 ## Platform rules to know (checked Nov 2026)
 
@@ -91,6 +139,7 @@ hookloop run [--dry-run] [--offline]   full daily loop
 hookloop demo                          offline end-to-end demo
 hookloop approve <post_id>             publish a reviewed post / retry failed platforms
 hookloop pending                       posts waiting for review
+hookloop review issue|post-id|decide …   helpers the review-issue workflows use
 hookloop hooks                         the hook library (what 1M+ videos taught it)
 hookloop metrics                       followers + post stats, 10k milestone check
 hookloop mediakit                      sponsorship one-pager from current stats
@@ -101,7 +150,8 @@ hookloop doctor | keygen
 
 ## Tests
 
-`pip install -e ".[dev]" && pytest`: 21 tests. They cover topic rotation, the 1M filter,
+`pip install -e ".[dev]" && pytest`. The suite also covers the review-issue text, `/approve` parsing,
+and that approving without credentials keeps a post pending. They cover topic rotation, the 1M filter,
 script rules and the originality guard, the critic revision, the hook bandit, the milestone,
 token encryption, the Claude tool-loop (web search pause/resume), and each publisher's request
 flow against mocked APIs, including TikTok's unaudited fallback, Instagram's resumable upload,

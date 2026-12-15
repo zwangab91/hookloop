@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import auth
+from . import auth, review
 from .config import load_config
 from .models import Script
 from .pipeline import open_store, render_with_fit, run_daily
@@ -29,7 +29,7 @@ def ci_report(s: dict) -> None:
     """On GitHub Actions: expose the post id to later steps and write a review card on the run page."""
     if os.environ.get("GITHUB_OUTPUT") and s.get("post_id"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-            f.write(f"post_id={s['post_id']}\n")
+            f.write(f"post_id={s['post_id']}\nstatus={s.get('status', '')}\n")
     if not os.environ.get("GITHUB_STEP_SUMMARY"):
         return
     pid = s.get("post_id", "")
@@ -48,8 +48,8 @@ def ci_report(s: dict) -> None:
     if s.get("videos"):
         lines += ["Separate copies (different handle / end-card button): " + ", ".join(sorted(s["videos"])), ""]
     if s.get("status") == "pending_review":
-        lines += [f"**Watch it:** download **hookloop-{pid}** under *Artifacts* at the bottom of this page.",
-                  f"**Publish it:** Actions → hookloop daily → Run workflow → approve: `{pid}`",
+        lines += [f"**Watch it:** the review issue for `{pid}` links the video; or download **hookloop-{pid}** under *Artifacts*.",
+                  f"**Publish it:** comment `/approve` on the review issue, or Actions → hookloop daily → Run workflow → approve: `{pid}`",
                   "Not happy with it? Do nothing; tomorrow's run makes a new one."]
     for r in s.get("results", []):
         lines.append(f"- {r['platform']}: {'ok' if r['ok'] else 'FAILED'} {r.get('url') or r.get('status', '')} "
@@ -86,7 +86,12 @@ def cmd_approve(args) -> None:
     if not args.dry_run and cfg.get("handle", "").strip() in ("", "@yourhandle"):
         raise SystemExit("handle is still the placeholder '@yourhandle'; set `handle` in config.yaml before publishing")
     store = open_store(cfg)
-    res = publish_post(store, args.post_id, make_publishers(cfg, store), dry_run=args.dry_run)
+    publishers = make_publishers(cfg, store)
+    if not publishers and not args.dry_run:
+        # don't mark the post failed: it stays pending so it can be published once credentials exist
+        raise SystemExit("no platform has credentials yet (TikTok / Instagram / YouTube secrets are empty); "
+                         f"{args.post_id} stays pending. Run `hookloop doctor` to see what's missing.")
+    res = publish_post(store, args.post_id, publishers, dry_run=args.dry_run)
     for r in res:
         print(f"{r.platform:10s} {'ok' if r.ok else 'FAILED':6s} {r.url or r.status} {r.warning or r.error}")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -101,6 +106,25 @@ def cmd_pending(args) -> None:
     store = open_store(_cfg(args))
     for p in store.posts(status="pending_review"):
         print(f"{p['id']}  {p['topic']}  {p['video_path']}")
+
+
+def cmd_review(args) -> None:
+    """Helpers for the GitHub-issue review flow (used by the workflows)."""
+    if args.action == "issue":
+        cfg = _cfg(args)
+        platforms = sorted(make_publishers(cfg, open_store(cfg)))
+        out = review.build_from_dir(Path(args.target), video_url=args.video_url, run_url=args.run_url, platforms=platforms)
+        if not platforms:
+            out["body"] += ("\n\n> ⚠️ No platform credentials are set yet (TikTok / Instagram / YouTube), so an approval "
+                            "is recorded but cannot post until they are added. See README → Go live.")
+        print(json.dumps(out))
+    elif args.action == "post-id":
+        pid = review.parse_post_id(Path(args.target).read_text())
+        if not pid:
+            raise SystemExit("no post id marker in that issue")
+        print(pid)
+    else:  # decide
+        print(review.decision(Path(args.target).read_text()) or "none")
 
 
 def cmd_hooks(args) -> None:
@@ -189,6 +213,10 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_approve)
 
     sub.add_parser("pending", help="list posts waiting for review").set_defaults(fn=cmd_pending)
+    p = sub.add_parser("review", help="GitHub-issue review helpers: issue <post_dir> | post-id <body_file> | decide <comment_file>")
+    p.add_argument("action", choices=["issue", "post-id", "decide"]); p.add_argument("target")
+    p.add_argument("--video-url", default=""); p.add_argument("--run-url", default="")
+    p.set_defaults(fn=cmd_review)
     p = sub.add_parser("hooks", help="show the hook library"); p.add_argument("-n", type=int, default=25)
     p.set_defaults(fn=cmd_hooks)
     sub.add_parser("metrics", help="pull followers + post stats, check the 10k milestone").set_defaults(fn=cmd_metrics)
